@@ -67,4 +67,4 @@ cp -r iso17025-calibration-uncertainty ~/.claude/skills/
 
 * 本リポジトリには ISO/IEC 17025 や GUM 等の規格本文は含まれません。
 
-* License: `[License: e.g., MIT]`
+* License: `[License:MIT]`
