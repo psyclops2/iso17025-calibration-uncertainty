@@ -12,6 +12,7 @@
 - **使用標準器・DUT・主要補機**:
   - 主標準器：型式 / 管理番号 / 校正証明書番号・有効期限（未確定は `[要確認]`）
   - 想定最良 DUT（CMC 用）：型式 / 分解能・仕様根拠
+  - 想定顧客 DUT の構造固有リスクと適用条件（実校正 SOP 向け）：（例：外付け低抵抗シャントの熱起電力、マルチプレクサ・スキャン周期、バーデン電圧制約等）
   - 予備測定・環境監視用補機：型式 / 管理番号 / 校正状態
 - **モデルから除外した要因と根拠**:
   - 切り捨て基準：（例：合成標準不確かさへの寄与比 < 1%）
@@ -51,15 +52,18 @@
 
 ### `scripts/budget_calc.py` 用 試算入力 JSON（設計フェーズ検算用）
 
+> 未確定の変数には `"status": "tbd"`（または `"distribution": "tbd"`）を付与すると、`u = 0` の下限ベースライン試算として自動警告付きで出力されます。
+
 ```json
 {
-  "equation": "Y = X_s + dX_drift + dX_rep",
+  "equation": "Y = X_s + dX_drift + dX_temp + dX_rep",
   "output": "Y",
   "output_unit": "V",
   "k": 2.0,
   "variables": {
-    "X_s": {"value": 10.0, "distribution": "normal", "half_width": 0.0001, "divisor": 2.0, "unit": "V"},
+    "X_s": {"value": 10.0005, "distribution": "normal", "half_width": 0.0001, "divisor": 2.0, "unit": "V"},
     "dX_drift": {"value": 0.0, "distribution": "rectangular", "half_width": 0.00005, "unit": "V"},
+    "dX_temp": {"value": 0.0, "status": "tbd", "unit": "V"},
     "dX_rep": {"value": 0.0, "u": 0.00001, "unit": "V"}
   }
 }

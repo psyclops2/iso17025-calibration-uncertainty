@@ -166,12 +166,43 @@ def evaluate_model(
     return last_name, last_val
 
 
-def resolve_standard_uncertainty(spec: dict[str, Any]) -> tuple[float, str]:
-    """Resolve standard uncertainty u(x_i) and a short distribution label."""
+TBD_DISTRIBUTION_LABELS = {"tbd", "pending", "unknown"}
+
+
+def format_decimal_clean(val: Decimal) -> str:
+    """Format a Decimal without losing significant digits (e.g. 100.0005 stays 100.0005)."""
+    if val == 0:
+        return "0"
+    abs_val = abs(val)
+    if abs_val >= Decimal("1e-4") and abs_val < Decimal("1e12"):
+        text = format(val.normalize(), "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return text or "0"
+    return f"{float(val):.10g}"
+
+
+def is_tbd_variable(spec: dict[str, Any]) -> bool:
+    """Return True when a variable is explicitly marked as TBD / unconfirmed."""
+    if spec.get("tbd") is True:
+        return True
+    status = str(spec.get("status", "")).strip().lower()
+    if status in TBD_DISTRIBUTION_LABELS:
+        return True
+    dist = str(spec.get("distribution", "")).strip().lower()
+    return dist in TBD_DISTRIBUTION_LABELS
+
+
+def resolve_standard_uncertainty(spec: dict[str, Any]) -> tuple[float, str, bool]:
+    """Resolve standard uncertainty u(x_i), distribution label, and TBD flag."""
+    tbd = is_tbd_variable(spec)
+    if tbd:
+        return 0.0, "tbd", True
+
     if "u" in spec and spec["u"] is not None:
         u_val = abs(float(spec["u"]))
         dist = str(spec.get("distribution", "direct"))
-        return u_val, dist
+        return u_val, dist, False
 
     if "half_width" in spec and spec["half_width"] is not None:
         half_width = abs(float(spec["half_width"]))
@@ -184,9 +215,9 @@ def resolve_standard_uncertainty(spec: dict[str, Any]) -> tuple[float, str]:
             raise ValueError(f"Unsupported distribution '{dist}' without explicit divisor")
         if divisor <= 0:
             raise ValueError(f"Divisor must be positive, got {divisor}")
-        return half_width / divisor, dist
+        return half_width / divisor, dist, False
 
-    return 0.0, "fixed"
+    return 0.0, "fixed", False
 
 
 def calculate_sensitivity(
@@ -246,28 +277,35 @@ def run_budget(data: dict[str, Any], k_override: float | None = None) -> dict[st
         raise ValueError("Coverage factor k must be positive")
 
     base_values: dict[str, Decimal] = {}
-    var_meta: list[tuple[str, dict[str, Any], float, str]] = []
+    var_meta: list[tuple[str, dict[str, Any], float, str, bool]] = []
+    tbd_variables: list[str] = []
     for name, spec in raw_vars.items():
         if not isinstance(spec, dict) or "value" not in spec:
             raise ValueError(f"Variable '{name}' must be an object containing 'value'")
         base_values[name] = Decimal(str(spec["value"]))
-        u_val, dist = resolve_standard_uncertainty(spec)
-        var_meta.append((name, spec, u_val, dist))
+        u_val, dist, is_tbd = resolve_standard_uncertainty(spec)
+        if is_tbd:
+            tbd_variables.append(name)
+        var_meta.append((name, spec, u_val, dist, is_tbd))
 
     output_name, y_val = evaluate_model(equations, base_values, target_output)
 
     rows: list[dict[str, Any]] = []
     contributions: list[float] = []
-    for name, spec, u_val, dist in var_meta:
+    for name, spec, u_val, dist, is_tbd in var_meta:
         c_i = calculate_sensitivity(equations, base_values, name, u_val, target_output)
         contrib = c_i * u_val
+        if contrib == 0:
+            contrib = 0.0
         contributions.append(contrib)
         rows.append(
             {
                 "name": name,
                 "value": float(base_values[name]),
+                "value_str": format_decimal_clean(base_values[name]),
                 "unit": str(spec.get("unit", "")),
                 "distribution": dist,
+                "tbd": is_tbd,
                 "u": u_val,
                 "c_i": c_i,
                 "contribution": contrib,
@@ -285,10 +323,13 @@ def run_budget(data: dict[str, Any], k_override: float | None = None) -> dict[st
         "equation": equation_text,
         "output_name": output_name,
         "output_value": float(y_val),
+        "output_value_str": format_decimal_clean(y_val),
         "output_unit": str(data.get("output_unit", "")),
         "u_c": u_c,
         "k": k_factor,
         "U": expanded_u,
+        "has_tbd": bool(tbd_variables),
+        "tbd_variables": tbd_variables,
         "variables": rows,
     }
 
@@ -296,21 +337,46 @@ def run_budget(data: dict[str, Any], k_override: float | None = None) -> dict[st
 def format_markdown(result: dict[str, Any]) -> str:
     """Format budget calculation result as a readable Markdown report."""
     out_unit = f" {result['output_unit']}" if result["output_unit"] else ""
+    out_val_str = result.get("output_value_str") or f"{result['output_value']:.10g}"
     lines = [
         f"### 試算結果（設計フェーズ概算 / k = {result['k']:g} 固定）",
         "",
-        f"- **モデル式**: `{result['equation']}`",
-        f"- **出力値 ({result['output_name']})**: `{result['output_value']:.8g}`{out_unit}",
-        f"- **合成標準不確かさ ($u_c$)**: `{result['u_c']:.6g}`{out_unit}",
-        f"- **拡張不確かさ ($U$, $k={result['k']:g}$)**: `{result['U']:.6g}`{out_unit}",
-        "",
-        "| 変数 | 値 | 単位 | 分布 | $u(x_i)$ | 感度係数 $c_i$ | 寄与 $c_i u(x_i)$ | 寄与率 (%) |",
-        "| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |",
     ]
+    if result.get("has_tbd"):
+        tbd_list = ", ".join(f"`{name}`" for name in result.get("tbd_variables", []))
+        lines.extend(
+            [
+                f"> **注意（下限ベースライン試算）**: 未確定変数（{tbd_list}）を `u = 0` として算出した設計下限値です。"
+                "実機仕様・実測値を確定するまで最終 CMC として使用できません。",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            f"- **モデル式**: `{result['equation']}`",
+            f"- **出力値 ({result['output_name']})**: `{out_val_str}`{out_unit}",
+            f"- **合成標準不確かさ ($u_c$)**: `{result['u_c']:.6g}`{out_unit}",
+            f"- **拡張不確かさ ($U$, $k={result['k']:g}$)**: `{result['U']:.6g}`{out_unit}",
+            "",
+            "| 変数 | 値 | 単位 | 分布 | $u(x_i)$ | 感度係数 $c_i$ | 寄与 $c_i u(x_i)$ | 寄与率 (%) |",
+            "| :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for row in result["variables"]:
+        val_str = row.get("value_str") or f"{row['value']:.10g}"
+        if row.get("tbd"):
+            dist_str = "`[要確認/TBD]`"
+            u_str = "TBD"
+            contrib_str = "TBD"
+            rate_str = "TBD"
+        else:
+            dist_str = row["distribution"]
+            u_str = f"{row['u']:.4g}"
+            contrib_str = f"{row['contribution']:.4g}"
+            rate_str = f"{row['contribution_rate_pct']:.2f}%"
         lines.append(
-            f"| `{row['name']}` | {row['value']:.6g} | {row['unit']} | {row['distribution']} "
-            f"| {row['u']:.4g} | {row['c_i']:.4g} | {row['contribution']:.4g} | {row['contribution_rate_pct']:.2f}% |"
+            f"| `{row['name']}` | {val_str} | {row['unit']} | {dist_str} "
+            f"| {u_str} | {row['c_i']:.4g} | {contrib_str} | {rate_str} |"
         )
     return "\n".join(lines)
 
