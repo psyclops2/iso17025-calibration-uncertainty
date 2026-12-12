@@ -193,7 +193,253 @@ def is_tbd_variable(spec: dict[str, Any]) -> bool:
     return dist in TBD_DISTRIBUTION_LABELS
 
 
-def resolve_standard_uncertainty(spec: dict[str, Any]) -> tuple[float, str, bool]:
+FIXED_DISTRIBUTION_LABELS = {"fixed", "constant"}
+NON_NORMAL_DOMINANT_DISTS = {"rectangular", "uniform", "u_shaped", "u-shaped", "arcsine"}
+BUILTIN_CONSTANTS = {"pi", "e", "tau", "math"}
+
+
+def extract_used_variables(equations: list[tuple[str | None, str]]) -> set[str]:
+    """Return all external variable names referenced in the RHS of equations."""
+    used: set[str] = set()
+    defined_lhs: set[str] = set()
+    for lhs, rhs in equations:
+        tree = ast.parse(rhs.strip().replace("^", "**"), mode="eval")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                # Exclude function call targets (e.g. log10, sqrt, abs)
+                if node.id in MATH_FUNCS or node.id == "abs" or node.id in BUILTIN_CONSTANTS:
+                    continue
+                if node.id not in defined_lhs:
+                    used.add(node.id)
+        if lhs is not None:
+            defined_lhs.add(lhs)
+    return used
+
+
+def _safe_eval(
+    equations: list[tuple[str | None, str]],
+    env: dict[str, Decimal],
+    target_output: str | None,
+) -> float | None:
+    try:
+        _, val = evaluate_model(equations, env, target_output)
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    except Exception:
+        return None
+
+
+def diagnose_model(
+    equations: list[tuple[str | None, str]],
+    base_values: dict[str, Decimal],
+    rows: list[dict[str, Any]],
+    raw_vars: dict[str, dict[str, Any]],
+    y0_float: float,
+    u_c: float,
+    target_output: str | None = None,
+) -> list[dict[str, Any]]:
+    """Detect common modeling pitfalls (zero-sensitivity, 0x0 products, TBD masking, non-linearity, dominant non-normal)."""
+    warnings: list[dict[str, Any]] = []
+    used_vars = extract_used_variables(equations)
+    scale_eps = 1e-12 * max(1.0, abs(y0_float))
+
+    # 1. Unused variables in model equations
+    for row in rows:
+        name = row["name"]
+        if name not in used_vars:
+            warnings.append(
+                {
+                    "code": "unused_variable",
+                    "severity": "warning",
+                    "variables": [name],
+                    "message": f"`{name}` はモデル式に未使用です（変数名のタイポまたは式への組み込み漏れを確認してください）。",
+                }
+            )
+
+    # 2. Implicit k=2.0 divisor for normal distribution
+    for row in rows:
+        name = row["name"]
+        spec = raw_vars[name]
+        if (
+            not row["tbd"]
+            and row["distribution"] == "normal"
+            and "half_width" in spec
+            and spec["half_width"] is not None
+            and ("divisor" not in spec or spec["divisor"] is None)
+        ):
+            warnings.append(
+                {
+                    "code": "implicit_normal_divisor",
+                    "severity": "info",
+                    "variables": [name],
+                    "message": f"`{name}` は `normal` で `divisor` 未指定のため既定 `k = 2.0` を適用しました（証明書の包含係数 $k \\neq 2$ に注意）。",
+                }
+            )
+
+    # 3. Zero-sensitivity detection (u > 0 but c_i == 0) and root-cause diagnosis
+    active_uncertain = [r for r in rows if (not r["tbd"]) and r["u"] > 0 and r["name"] in used_vars]
+    tbd_zero_vars = [r["name"] for r in rows if r["tbd"] and r["name"] in used_vars and base_values[r["name"]] == 0]
+    reported_pairs: set[tuple[str, str]] = set()
+
+    for row in active_uncertain:
+        name = row["name"]
+        u_i = row["u"]
+        c_i = row["c_i"]
+        contrib = abs(c_i * u_i)
+
+        if abs(c_i) <= 1e-15 or contrib == 0.0:
+            diagnosed = False
+
+            # 3a. Single-variable 2nd-order / extremum check (e.g. cos(theta) at theta=0)
+            du_i = Decimal(str(u_i))
+            env_p = dict(base_values)
+            env_m = dict(base_values)
+            env_p[name] = base_values[name] + du_i
+            env_m[name] = base_values[name] - du_i
+            yp = _safe_eval(equations, env_p, target_output)
+            ym = _safe_eval(equations, env_m, target_output)
+            if yp is not None and ym is not None:
+                second_diff = abs(yp + ym - 2.0 * y0_float)
+                if second_diff > scale_eps:
+                    diagnosed = True
+                    warnings.append(
+                        {
+                            "code": "second_order_only",
+                            "severity": "warning",
+                            "variables": [name],
+                            "message": (
+                                f"`{name}` は一次感度 $c_i = 0$ ですが二次変化が検出されました（極値点・偶関数項の疑い、"
+                                f"$\\pm u$ 二次差分 ≈ `{second_diff:.4g}`）。一次近似では寄与が消えるため JCGM 101 MC 検証または式見直しが必要です。"
+                            ),
+                        }
+                    )
+
+            # 3b. Pairwise joint perturbation check (e.g. C_T * (T_use - T_ref) at delta_T = 0)
+            for other in active_uncertain:
+                other_name = other["name"]
+                if other_name == name:
+                    continue
+                pair_key = tuple(sorted((name, other_name)))
+                if pair_key in reported_pairs:
+                    diagnosed = True
+                    continue
+                du_j = Decimal(str(other["u"]))
+                env_ij = dict(base_values)
+                env_ij[name] = base_values[name] + du_i
+                env_ij[other_name] = base_values[other_name] + du_j
+                env_i = dict(base_values)
+                env_i[name] = base_values[name] + du_i
+                env_j = dict(base_values)
+                env_j[other_name] = base_values[other_name] + du_j
+                y_ij = _safe_eval(equations, env_ij, target_output)
+                y_i = _safe_eval(equations, env_i, target_output)
+                y_j = _safe_eval(equations, env_j, target_output)
+                if y_ij is not None and y_i is not None and y_j is not None:
+                    cross = abs(y_ij - y_i - y_j + y0_float)
+                    if cross > scale_eps:
+                        diagnosed = True
+                        reported_pairs.add(pair_key)
+                        warnings.append(
+                            {
+                                "code": "zero_product_coupling",
+                                "severity": "warning",
+                                "variables": [name, other_name],
+                                "message": (
+                                    f"`{name}` と `{other_name}` の積で偏差ゼロ等により一次感度が消失しています"
+                                    f"（交差項 $|\\Delta_{{ij}}|$ ≈ `{cross:.4g}`）。基準温度一致（$\\Delta T = 0$）等の場合は、"
+                                    "独立誤差項への置き換え・許容幅端での試算、または JCGM 101 MC 検証が必要です。"
+                                ),
+                            }
+                        )
+
+            # 3c. Masked by a TBD variable set to 0 (e.g. alpha=0 masking temperature sensitivity)
+            masked_by: list[str] = []
+            for tbd_name in tbd_zero_vars:
+                probe_env = dict(base_values)
+                probe_env[tbd_name] = Decimal("1e-3")
+                try:
+                    c_probe = calculate_sensitivity(equations, probe_env, name, u_i, target_output)
+                    if abs(c_probe) > 1e-15:
+                        masked_by.append(tbd_name)
+                except Exception:
+                    pass
+            if masked_by:
+                diagnosed = True
+                tbd_str = ", ".join(f"`{t}`" for t in masked_by)
+                warnings.append(
+                    {
+                        "code": "tbd_masks_sensitivity",
+                        "severity": "warning",
+                        "variables": [name] + masked_by,
+                        "message": (
+                            f"未確定変数（{tbd_str}）を 0 と仮置きしているため、確定変数 `{name}` の感度係数が 0 になっています。"
+                            "係数確定後に再試算してください。"
+                        ),
+                    }
+                )
+
+            if not diagnosed:
+                warnings.append(
+                    {
+                        "code": "zero_sensitivity",
+                        "severity": "warning",
+                        "variables": [name],
+                        "message": f"`{name}` は `u > 0` ですが感度係数 $c_i = 0$ です（式の構造・定数 0 乗算・入力値を確認してください）。",
+                    }
+                )
+        else:
+            # 4. Strong non-linearity check (when c_i != 0)
+            du_i = Decimal(str(u_i))
+            env_p = dict(base_values)
+            env_m = dict(base_values)
+            env_p[name] = base_values[name] + du_i
+            env_m[name] = base_values[name] - du_i
+            yp = _safe_eval(equations, env_p, target_output)
+            ym = _safe_eval(equations, env_m, target_output)
+            if yp is not None and ym is not None:
+                nl_ratio = abs(yp + ym - 2.0 * y0_float) / (2.0 * contrib)
+                if nl_ratio > 0.05:
+                    warnings.append(
+                        {
+                            "code": "strong_nonlinearity",
+                            "severity": "warning",
+                            "variables": [name],
+                            "message": (
+                                f"`{name}` に強い非線形性が検出されました（$\\pm u$ での二次ズレ比 {nl_ratio * 100:.1f}% > 5%）。"
+                                "正式計算では JCGM 101 モンテカルロ検証を推奨します。"
+                            ),
+                        }
+                    )
+
+    # 5. Dominant non-normal distribution check (u_rest / u_dom <= 0.70)
+    if u_c > 0:
+        non_normal_rows = [
+            r for r in rows if (not r["tbd"]) and r["distribution"].lower() in NON_NORMAL_DOMINANT_DISTS and abs(r["contribution"]) > 0
+        ]
+        if non_normal_rows:
+            dom = max(non_normal_rows, key=lambda r: abs(r["contribution"]))
+            u_dom = abs(dom["contribution"])
+            u_rest_sq = max(0.0, u_c ** 2 - u_dom ** 2)
+            u_rest = math.sqrt(u_rest_sq)
+            ratio = u_rest / u_dom if u_dom > 0 else float("inf")
+            if ratio <= 0.70:
+                warnings.append(
+                    {
+                        "code": "dominant_non_normal",
+                        "severity": "warning",
+                        "variables": [dom["name"]],
+                        "message": (
+                            f"非正規分布 `{dom['name']}`（{dom['distribution']}、寄与率 {dom['contribution_rate_pct']:.1f}%）が支配的です"
+                            f"（$u_{{\\text{{rest}}}} / u_{{\\text{{dom}}}} = {ratio:.2f} \\le 0.70$）。"
+                            "中心極限定理が崩れるため、$k = 2$ ではなく畳み込みまたは JCGM 101 MC 検証が必要です。"
+                        ),
+                    }
+                )
+
+    return warnings
+
+
+def resolve_standard_uncertainty(spec: dict[str, Any], var_name: str = "") -> tuple[float, str, bool]:
     """Resolve standard uncertainty u(x_i), distribution label, and TBD flag."""
     tbd = is_tbd_variable(spec)
     if tbd:
@@ -216,6 +462,14 @@ def resolve_standard_uncertainty(spec: dict[str, Any]) -> tuple[float, str, bool
         if divisor <= 0:
             raise ValueError(f"Divisor must be positive, got {divisor}")
         return half_width / divisor, dist, False
+
+    raw_dist = str(spec.get("distribution", "")).strip().lower()
+    if raw_dist and raw_dist not in FIXED_DISTRIBUTION_LABELS:
+        label = f" '{var_name}'" if var_name else ""
+        raise ValueError(
+            f"Variable{label} specifies distribution '{raw_dist}' without 'u' or 'half_width' "
+            "(provide uncertainty, or set status='tbd' if unconfirmed, or distribution='fixed' for exact constants)"
+        )
 
     return 0.0, "fixed", False
 
@@ -283,7 +537,7 @@ def run_budget(data: dict[str, Any], k_override: float | None = None) -> dict[st
         if not isinstance(spec, dict) or "value" not in spec:
             raise ValueError(f"Variable '{name}' must be an object containing 'value'")
         base_values[name] = Decimal(str(spec["value"]))
-        u_val, dist, is_tbd = resolve_standard_uncertainty(spec)
+        u_val, dist, is_tbd = resolve_standard_uncertainty(spec, name)
         if is_tbd:
             tbd_variables.append(name)
         var_meta.append((name, spec, u_val, dist, is_tbd))
@@ -318,6 +572,15 @@ def run_budget(data: dict[str, Any], k_override: float | None = None) -> dict[st
 
     u_c = calculate_combined_uncertainty(contributions)
     expanded_u = k_factor * u_c
+    warnings = diagnose_model(
+        equations=equations,
+        base_values=base_values,
+        rows=rows,
+        raw_vars=raw_vars,
+        y0_float=float(y_val),
+        u_c=u_c,
+        target_output=target_output,
+    )
 
     return {
         "equation": equation_text,
@@ -330,6 +593,7 @@ def run_budget(data: dict[str, Any], k_override: float | None = None) -> dict[st
         "U": expanded_u,
         "has_tbd": bool(tbd_variables),
         "tbd_variables": tbd_variables,
+        "warnings": warnings,
         "variables": rows,
     }
 
@@ -346,7 +610,8 @@ def format_markdown(result: dict[str, Any]) -> str:
         tbd_list = ", ".join(f"`{name}`" for name in result.get("tbd_variables", []))
         lines.extend(
             [
-                f"> **注意（下限ベースライン試算）**: 未確定変数（{tbd_list}）を `u = 0` として算出した設計下限値です。"
+                f"> **注意（未確定変数を含む暫定試算）**: 未確定変数（{tbd_list}）を `u = 0` として算出した暫定値です。"
+                "独立な加法項のみが未確定なら設計下限になりますが、非線形モデルの未確定係数や暫定仕様値を含む場合は下限とは限りません。"
                 "実機仕様・実測値を確定するまで最終 CMC として使用できません。",
                 "",
             ]
@@ -378,6 +643,12 @@ def format_markdown(result: dict[str, Any]) -> str:
             f"| `{row['name']}` | {val_str} | {row['unit']} | {dist_str} "
             f"| {u_str} | {row['c_i']:.4g} | {contrib_str} | {rate_str} |"
         )
+    warnings = result.get("warnings") or []
+    if warnings:
+        lines.extend(["", "#### モデル診断アラート"])
+        for w in warnings:
+            tag = "WARNING" if w.get("severity") == "warning" else "INFO"
+            lines.append(f"- **[{tag}: `{w['code']}`]** {w['message']}")
     return "\n".join(lines)
 
 
